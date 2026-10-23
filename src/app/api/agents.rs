@@ -302,7 +302,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::app::api_helpers::AGENT_PROMPT_SUBMIT_DELAY;
+    use crate::app::api_helpers::agent_prompt_submit_delay;
     use crate::{
         api::schema::{AgentStatus, SuccessResponse},
         app::Mode,
@@ -372,7 +372,7 @@ mod tests {
                 .unwrap(),
             Bytes::from_static(b"\r")
         );
-        assert!(bracketed_started.elapsed() >= AGENT_PROMPT_SUBMIT_DELAY);
+        assert!(bracketed_started.elapsed() >= agent_prompt_submit_delay());
 
         app.lookup_runtime_sender(0, pane_id)
             .unwrap()
@@ -397,7 +397,7 @@ mod tests {
                 .unwrap(),
             Bytes::from_static(b"\r")
         );
-        assert!(raw_started.elapsed() >= AGENT_PROMPT_SUBMIT_DELAY);
+        assert!(raw_started.elapsed() >= agent_prompt_submit_delay());
 
         let rejected = app.handle_agent_prompt(
             "req-label".into(),
@@ -438,7 +438,7 @@ mod tests {
         assert_eq!(error.error.code, "agent_blocked");
         assert!(
             tokio::time::timeout(
-                AGENT_PROMPT_SUBMIT_DELAY + Duration::from_millis(100),
+                agent_prompt_submit_delay() + Duration::from_millis(100),
                 rx.recv()
             )
             .await

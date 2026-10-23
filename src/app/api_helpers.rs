@@ -63,11 +63,34 @@ pub(super) fn encode_api_submission_parts(
 /// the same read as the text is taken as part of the paste and inserted as a
 /// newline, leaving the prompt sitting unsubmitted. ConPTY on Windows
 /// delivers a single write as one input batch, so it always lands that way.
-pub(super) const AGENT_PROMPT_SUBMIT_DELAY: std::time::Duration =
-    std::time::Duration::from_millis(300);
+///
+/// This is a race, not a rule: the agent decides when its paste buffer has
+/// settled, and a slower machine or a busy Node process settles later. Windows
+/// gets a wider gap because ConPTY batching makes the race tighter there and
+/// losing it leaves a room message sitting in the pane as an unsent draft,
+/// which looks exactly like the runtime having done nothing at all.
+const DEFAULT_AGENT_PROMPT_SUBMIT_DELAY_MS: u64 = if cfg!(windows) { 1_200 } else { 300 };
+
+/// Override for the gap above, in milliseconds.
+///
+/// Exists because the right value depends on the operator's machine and agent,
+/// and the only person who can measure it is the one watching the pane.
+const AGENT_PROMPT_SUBMIT_DELAY_ENV_VARS: (&str, &str) =
+    ("VRSPI_AGENT_SUBMIT_DELAY_MS", "HERDR_AGENT_SUBMIT_DELAY_MS");
+
+pub(super) fn agent_prompt_submit_delay() -> std::time::Duration {
+    let (primary, legacy) = AGENT_PROMPT_SUBMIT_DELAY_ENV_VARS;
+    let configured = crate::brand::env_var(primary, legacy)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        // A zero delay means "same read as the text", which is the failure
+        // this gap exists to avoid, so it is not an accepted value.
+        .filter(|millis| *millis > 0);
+    std::time::Duration::from_millis(configured.unwrap_or(DEFAULT_AGENT_PROMPT_SUBMIT_DELAY_MS))
+}
 
 /// Types `text` into an agent pane now and presses Enter after
-/// [`AGENT_PROMPT_SUBMIT_DELAY`], so the agent submits it instead of holding
+/// [`agent_prompt_submit_delay`], so the agent submits it instead of holding
 /// it as a pasted draft.
 pub(super) fn send_agent_prompt(
     runtime: &crate::terminal::TerminalRuntime,
@@ -75,7 +98,7 @@ pub(super) fn send_agent_prompt(
 ) -> Result<(), tokio::sync::mpsc::error::TrySendError<bytes::Bytes>> {
     let (text, enter) = encode_api_submission_parts(runtime, text);
     runtime.try_send_bytes(bytes::Bytes::from(text))?;
-    runtime.send_bytes_after(bytes::Bytes::from(enter), AGENT_PROMPT_SUBMIT_DELAY);
+    runtime.send_bytes_after(bytes::Bytes::from(enter), agent_prompt_submit_delay());
     Ok(())
 }
 
@@ -334,5 +357,63 @@ mod metadata_token_tests {
             .map(|index| (format!("key{index}"), Some("value".into())))
             .collect();
         assert!(normalize_metadata_tokens(too_many).is_err());
+    }
+}
+
+#[cfg(test)]
+mod submit_delay_tests {
+    use super::*;
+    use std::sync::{Mutex, OnceLock};
+
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[test]
+    fn the_submit_gap_can_be_tuned_but_never_closed() {
+        // The gap is a race against the agent's paste buffer, and only the
+        // operator watching the pane can measure the right value. Zero is
+        // refused because it recreates the bug: an Enter in the same read as
+        // the text becomes a newline, leaving a room message as an unsent
+        // draft in the pane.
+        let _guard = env_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let (primary, legacy) = AGENT_PROMPT_SUBMIT_DELAY_ENV_VARS;
+        for name in [primary, legacy] {
+            std::env::remove_var(name);
+        }
+
+        let default = agent_prompt_submit_delay();
+        assert_eq!(
+            default.as_millis() as u64,
+            DEFAULT_AGENT_PROMPT_SUBMIT_DELAY_MS
+        );
+        assert!(
+            default >= std::time::Duration::from_millis(300),
+            "the default must stay wide enough for the platform"
+        );
+
+        std::env::set_var(primary, "2500");
+        assert_eq!(agent_prompt_submit_delay().as_millis(), 2_500);
+
+        std::env::set_var(primary, "0");
+        assert_eq!(
+            agent_prompt_submit_delay().as_millis() as u64,
+            DEFAULT_AGENT_PROMPT_SUBMIT_DELAY_MS,
+            "zero is not an accepted value"
+        );
+
+        std::env::set_var(primary, "not-a-number");
+        assert_eq!(
+            agent_prompt_submit_delay().as_millis() as u64,
+            DEFAULT_AGENT_PROMPT_SUBMIT_DELAY_MS
+        );
+
+        // The Herdr-era spelling still works for anyone who already set it.
+        std::env::remove_var(primary);
+        std::env::set_var(legacy, "900");
+        assert_eq!(agent_prompt_submit_delay().as_millis(), 900);
+
+        std::env::remove_var(legacy);
     }
 }
