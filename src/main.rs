@@ -64,6 +64,7 @@ mod build_info;
 mod checksum;
 mod cli;
 mod client;
+mod codex_sessions;
 mod collaboration;
 mod company;
 mod config;

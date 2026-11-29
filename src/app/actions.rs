@@ -3077,6 +3077,8 @@ impl AppState {
                 let _ = cache_updates;
                 Vec::new()
             }
+            // Applied by App, which re-enters as AgentSessionReported.
+            AppEvent::CodexSessionDiscovered { .. } => Vec::new(),
             AppEvent::WorktreeAddFinished(_) => Vec::new(),
             AppEvent::WorktreeRemoveFinished(_) => Vec::new(),
             AppEvent::TabBarCommandFinished { .. } => Vec::new(),

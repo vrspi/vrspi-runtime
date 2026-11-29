@@ -150,6 +150,33 @@ impl App {
             return Vec::new();
         }
 
+        if let AppEvent::CodexSessionDiscovered {
+            pane_id,
+            session_id,
+        } = ev
+        {
+            return self.apply_codex_session_lookup(pane_id, session_id);
+        }
+        match &ev {
+            AppEvent::AgentProcessDetected {
+                pane_id,
+                agent: crate::detect::Agent::Codex,
+                observed_at,
+            } => self.note_codex_launch(*pane_id, *observed_at),
+            // A finished turn has just written the pane's conversation.
+            AppEvent::StateChanged {
+                pane_id,
+                agent: Some(crate::detect::Agent::Codex),
+                state: crate::detect::AgentState::Idle,
+                ..
+            } => self.start_codex_session_lookup(*pane_id),
+            // The hook got there first; the lookup has nothing left to do.
+            AppEvent::AgentSessionReported { pane_id, .. } => {
+                self.stop_codex_session_lookup(*pane_id)
+            }
+            _ => {}
+        }
+
         if let AppEvent::GitStatusRefreshed {
             results,
             cache_updates,

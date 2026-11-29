@@ -3,7 +3,7 @@
 # managed by vrspi; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # VRSPI_INTEGRATION_ID=codex
-# VRSPI_INTEGRATION_VERSION=8
+# VRSPI_INTEGRATION_VERSION=9
 
 set -eu
 
@@ -21,6 +21,13 @@ esac
 [ -n "${VRSPI_SOCKET_PATH:-${HERDR_SOCKET_PATH:-}}" ] || exit 0
 [ -n "${VRSPI_PANE_ID:-${HERDR_PANE_ID:-}}" ] || exit 0
 command -v python3 >/dev/null 2>&1 || exit 0
+# Interactive Codex runs hooks inside a shared `codex app-server`, which keeps
+# the environment of whichever terminal started it. Its pane id then belongs
+# to some other pane, or to none, so reporting from there would attach this
+# conversation to the wrong pane. Vrspi finds those sessions itself instead.
+case "$(ps -o command= -p "$PPID" 2>/dev/null || true)" in
+  *" app-server"*) exit 0 ;;
+esac
 
 VRSPI_ACTION="$action" VRSPI_HOOK_INPUT_FILE="$hook_input_file" python3 - <<'PY'
 import json

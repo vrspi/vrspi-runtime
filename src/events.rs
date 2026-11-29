@@ -148,6 +148,14 @@ pub enum AppEvent {
         pane_id: PaneId,
         cwd: std::path::PathBuf,
     },
+    /// Background discovery matched a Codex pane to its conversation on disk.
+    /// Applied by the app only if the pane still needs it; see
+    /// `crate::codex_sessions`.
+    CodexSessionDiscovered {
+        pane_id: PaneId,
+        /// `None` when nothing matched before the search gave up.
+        session_id: Option<String>,
+    },
     /// Background git status refresh completed for workspaces.
     GitStatusRefreshed {
         results: Vec<WorkspaceGitStatus>,
