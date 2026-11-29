@@ -190,7 +190,10 @@ jobs:
 
   build-windows:
     if: ${{ inputs.build_group == 'windows' || inputs.build_group == 'all' }}
-    runs-on: windows-latest
+    # Same image as the Release workflow, so this check builds what a release
+    # builds. windows-latest moved to Visual Studio 18, whose C++ library
+    # refuses the Clang that zig uses for the vendored libghostty-vt.
+    runs-on: windows-2022
     env:
       LIBGHOSTTY_VT_OPTIMIZE: ${{ inputs.libghostty_optimize }}
       LIBGHOSTTY_VT_SIMD: ${{ inputs.libghostty_simd }}
