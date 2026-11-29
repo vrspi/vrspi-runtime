@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## [0.9.7] - 2026-11-29
+
+### Fixed
+- Codex conversations now come back after you restart your computer or stop
+  the Vrspi server. Each Codex pane reopens in the conversation it was having,
+  like Claude panes already did, and a room seat held by Codex keeps working.
+  Before, Codex panes reopened as a new, empty Codex. Run
+  `vrspi integration install codex` once after updating.
+- On Windows, a room message that mentions an agent is now sent instead of
+  waiting in the agent's prompt for Enter. If it still waits on your machine,
+  set `VRSPI_AGENT_SUBMIT_DELAY_MS` to a longer delay, for example `2000`.
+
 ## [0.9.6] - 2026-10-04
 
 ### Added
