@@ -1631,7 +1631,12 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     break
                 metered.moved("bytes_out", len(chunk))
-            stop.set()
+            if not stop.is_set():
+                # The machine side ended (server stopped, laptop asleep, tunnel
+                # dropped). The loop below is blocked in ws_read with no
+                # timeout, so close the browser's socket too, or the tab keeps
+                # showing a dead terminal as connected.
+                end_session(1000, "device closed")
 
         reader = threading.Thread(target=pump_pty, daemon=True)
         reader.start()

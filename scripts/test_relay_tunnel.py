@@ -16,6 +16,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from relay_test_support import (  # noqa: E402
     CLOSE, DATA, OPEN, OPEN_FAIL, OPEN_OK, OWNER, WINDOW, RelayCase,
 )
+from test_relay_usage import Browser, EchoBridge  # noqa: E402
 
 
 def u32(value):
@@ -283,6 +284,61 @@ class TunnelStreams(RelayCase):
             time.sleep(0.05)
         self.assertFalse(path.exists())
         self.assertFalse(self.devices()[0]["connected"])
+
+
+class BrowserSessionEnd(RelayCase):
+    """When the machine side of a browser session ends, the browser hears it.
+
+    Before the fix the relay's read loop sat in ws_read with no timeout, so
+    the tab kept showing Connected with a dead terminal until a key press.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, self.relay, "Bridge", self.relay.Bridge)
+        self.relay.Bridge = EchoBridge
+
+    def next_frame(self, browser, timeout=5.0):
+        browser.sock.settimeout(timeout)
+        while len(browser.buffer) < 2:
+            chunk = browser.sock.recv(65536)
+            if not chunk:
+                return None
+            browser.buffer += chunk
+        opcode, length, offset = browser.buffer[0] & 0x0F, browser.buffer[1] & 0x7F, 2
+        if length == 126:
+            while len(browser.buffer) < 4:
+                browser.buffer += browser.sock.recv(65536)
+            length, offset = struct.unpack(">H", browser.buffer[2:4])[0], 4
+        while len(browser.buffer) < offset + length:
+            browser.buffer += browser.sock.recv(65536)
+        payload = browser.buffer[offset:offset + length]
+        browser.buffer = browser.buffer[offset + length:]
+        return opcode, payload
+
+    def test_device_side_ending_closes_the_browser_with_1000(self):
+        _, mine = self.register()
+        self.online(mine["device_token"])
+        browser = Browser(self.port, mine["device_id"])
+        self.addCleanup(browser.sock.close)
+        self.assertEqual(browser.status, 101)
+        browser.send(b"hello")
+        self.assertIn(b"hello", browser.read_until(b"hello"))
+        # The machine goes away: the client in the PTY sees EOF and exits.
+        EchoBridge.instances[-1].far.close()
+        frame = self.next_frame(browser)
+        while frame is not None and frame[0] != 0x8:
+            frame = self.next_frame(browser)
+        self.assertIsNotNone(frame, "socket ended without a close frame")
+        code = struct.unpack(">H", frame[1][:2])[0]
+        self.assertEqual((code, frame[1][2:]), (1000, b"device closed"))
+        # ...and the relay hangs up rather than waiting for a key press.
+        browser.sock.settimeout(5)
+        self.assertEqual(browser.sock.recv(65536), b"")
+        deadline = time.monotonic() + 3
+        while self.relay.BROWSER_SESSIONS and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.relay.BROWSER_SESSIONS, {})
 
 
 class TunnelLogging(RelayCase):
