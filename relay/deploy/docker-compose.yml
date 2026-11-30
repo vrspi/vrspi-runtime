@@ -1,0 +1,106 @@
+# The browser side of Vrspi remote access (v2: outbound WSS device tunnel).
+#
+# Services:
+#   - vrspi-relay-init: one-shot chown of the persistent volume so an existing
+#     root-owned volume works under the unprivileged relay user.
+#   - vrspi-relay: standard-library Python relay + pinned `vrspi` client binary.
+#   - vrspi-relay-auth: oauth2-proxy authenticating browser sessions and CLI
+#     bearer registration/removal against Keycloak, while skipping auth on the
+#     device tunnel route (which authenticates with X-Vrspi-Device-Token).
+#
+# Neither long-running container publishes a host port. The shared nginx
+# reaches vrspi-relay-auth by container name over finwassel-network.
+name: vrspi-relay
+
+services:
+  vrspi-relay-init:
+    image: python:3.12-slim
+    container_name: vrspi-relay-init
+    restart: "no"
+    user: "0:0"
+    command:
+      - sh
+      - -eu
+      - -c
+      - |
+        chown -R "${VRSPI_RELAY_UID}:${VRSPI_RELAY_GID}" /var/lib/vrspi-relay
+        chmod 0700 /var/lib/vrspi-relay
+    volumes:
+      - relay-home:/var/lib/vrspi-relay
+    networks: [relay-internal]
+
+  # Debian rather than Alpine on purpose: the released vrspi binary is built
+  # against glibc, and would not run under musl.
+  vrspi-relay:
+    image: python:3.12-slim
+    container_name: vrspi-relay
+    restart: unless-stopped
+    depends_on:
+      vrspi-relay-init:
+        condition: service_completed_successfully
+    user: "${VRSPI_RELAY_UID}:${VRSPI_RELAY_GID}"
+    command: ["python3", "-u", "/opt/vrspi-relay/vrspi_relay.py"]
+    environment:
+      VRSPI_RELAY_HOST: "0.0.0.0"
+      VRSPI_RELAY_PORT: "8787"
+      VRSPI_RELAY_BIN: /usr/local/bin/vrspi
+      # [R1] oauth2-proxy sets X-Forwarded-Email on both interactive browser
+      # sign-ins and JWT bearer requests (X-Forwarded-Preferred-Username is
+      # left empty on JWT bearer requests in oauth2-proxy v7.7.1).
+      VRSPI_RELAY_USER_HEADER: X-Forwarded-Email
+      # Private per-tunnel Unix sockets inside an isolated container tmpfs:
+      # no host sshd, no shared tunnel UID, and no host socket bind-mount.
+      VRSPI_RELAY_TUNNEL_DIR: /run/vrspi-relay/tunnels
+      VRSPI_RELAY_MIN_DEVICE_VERSION: "${VRSPI_RELAY_MIN_DEVICE_VERSION:-0.9.8}"
+      HOME: /var/lib/vrspi-relay
+      TERM: xterm-256color
+    tmpfs:
+      - /run/vrspi-relay:rw,noexec,nosuid,nodev,uid=${VRSPI_RELAY_UID},gid=${VRSPI_RELAY_GID},mode=0700
+    volumes:
+      - /opt/vrspi-relay/vrspi_relay.py:/opt/vrspi-relay/vrspi_relay.py:ro
+      - /opt/vrspi-relay/static:/opt/vrspi-relay/static:ro
+      - /opt/vrspi-relay/bin/vrspi:/usr/local/bin/vrspi:ro
+      - relay-home:/var/lib/vrspi-relay
+    # Only the proxy network. The relay trusts X-Forwarded-Email on browser/API
+    # routes, and the shared docker network carries unrelated workloads.
+    networks: [relay-internal]
+
+  vrspi-relay-auth:
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.7.1
+    container_name: vrspi-relay-auth
+    restart: unless-stopped
+    depends_on:
+      - vrspi-relay
+    env_file: /opt/vrspi-relay/oauth2-proxy.env
+    command:
+      - --provider=keycloak-oidc
+      - --oidc-issuer-url=https://auth.vrspi.com/realms/vrspi
+      - --redirect-url=https://app.vrspi.com/oauth2/callback
+      - --http-address=0.0.0.0:4180
+      - --upstream=http://vrspi-relay:8787/
+      - --email-domain=*
+      - --pass-user-headers=true
+      - --skip-provider-button=true
+      - --cookie-secure=true
+      - --code-challenge-method=S256
+      - --reverse-proxy=true
+      - --proxy-websockets=true
+      # [R1] CLI register/disconnect authenticate with a Keycloak access token
+      # carrying aud=vrspi-relay (from the vrspi-cli audience mapper).
+      - --skip-jwt-bearer-tokens=true
+      - --extra-jwt-issuers=https://auth.vrspi.com/realms/vrspi=vrspi-relay
+      # Spec v2 §3: devices dial wss://app.vrspi.com/api/devices/tunnel with
+      # X-Vrspi-Device-Token; oauth2-proxy skips auth on this route only, and
+      # the relay ignores all identity headers there.
+      - --skip-auth-route=GET=^/api/devices/tunnel$
+    networks: [relay-internal, finwassel-network]
+
+volumes:
+  relay-home:
+
+networks:
+  relay-internal:
+    internal: true
+  # Shared with the rest of the box; nginx lives here.
+  finwassel-network:
+    external: true

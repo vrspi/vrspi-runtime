@@ -1,0 +1,31 @@
+/* app.vrspi.com device chooser and terminal. Served with a strict CSP: keep
+   every style in this file (or xterm's own sheet), never inline in HTML. */
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:#0e1210;color:#e6ede9;font:14px/1.5 ui-sans-serif,-apple-system,"Segoe UI",sans-serif;
+     padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+header{display:flex;align-items:center;gap:.75rem;padding:.7rem 1rem;border-bottom:1px solid #233029}
+header b{font-weight:600}header b span{color:#4ade80}
+#who{margin-left:auto;color:#8fa39a;font-size:.85rem}
+main{padding:1rem;max-width:46rem;margin:0 auto}
+h1{font-size:.8rem;text-transform:uppercase;letter-spacing:.09em;color:#8fa39a;margin:0 0 .7rem}
+.device{display:flex;align-items:center;gap:.7rem;width:100%;text-align:left;cursor:pointer;
+        background:#161c19;border:1px solid #233029;border-radius:8px;padding:.85rem 1rem;margin-bottom:.5rem;
+        color:inherit;font:inherit}
+.device:hover:not(:disabled){border-color:#4ade80}
+.device:disabled{opacity:.5;cursor:not-allowed}
+.row{display:flex;gap:.5rem;align-items:stretch}
+.row .device{flex:1}
+.remove{flex:none;background:none;border:1px solid #233029;border-radius:8px;color:#8fa39a;cursor:pointer;
+        font:inherit;font-size:.82rem;padding:0 .9rem;margin-bottom:.5rem}
+.remove:hover{border-color:#f87171;color:#f87171}
+.remove.armed{border-color:#f87171;color:#f87171}
+#error{color:#f87171;margin:.5rem 0 0}
+.dot{width:.55rem;height:.55rem;border-radius:50%;background:#8fa39a;flex:none}
+.dot.on{background:#4ade80}
+.meta{margin-left:auto;color:#8fa39a;font-size:.82rem}
+.empty{color:#8fa39a}
+.hidden{display:none}
+#term{display:none;height:100vh}
+#term.live{display:block}
+code{font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;background:#161c19;padding:.15rem .35rem;border-radius:4px}
