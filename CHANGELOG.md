@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## [0.9.8] - 2026-11-30
+
+### Added
+- Use this machine from a browser. Run `vrspi device connect` once, then open
+  https://app.vrspi.com on any computer or phone, sign in, and pick the
+  machine. Nothing else needs installing: no SSH, no tunnel app, no open port.
+  Vrspi keeps the connection itself and reconnects after sleep or a network
+  change. `vrspi device status` shows whether the machine is reachable, and
+  `vrspi device disconnect` turns it off and removes the machine from the list.
+  The relay at app.vrspi.com can see and type into a browser session while it
+  is open; the connection is encrypted up to the relay, not end to end.
+
+### Changed
+- Signing in no longer needs `curl`: Vrspi talks to vrspi.com itself.
+
+### Removed
+- `vrspi device enroll` and the SSH-based browser setup. Run
+  `vrspi device connect` instead; old enrollments do not carry over.
+
 ## [0.9.7] - 2026-11-29
 
 ### Fixed
