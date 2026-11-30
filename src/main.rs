@@ -69,6 +69,7 @@ mod collaboration;
 mod company;
 mod config;
 mod detect;
+mod device_access;
 mod events;
 mod ghostty;
 mod handoff_runtime;

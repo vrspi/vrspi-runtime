@@ -1,4 +1,8 @@
 mod attach;
+/// Browser access, running: the supervisor and tunnel inside the server.
+pub(crate) mod device_link;
+/// Browser access (spec v2): protocol core of the device tunnel.
+pub(crate) mod device_tunnel;
 #[cfg(unix)]
 mod host_unix;
 

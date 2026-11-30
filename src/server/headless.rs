@@ -5131,6 +5131,9 @@ pub fn run_server() -> io::Result<()> {
             event_hub,
         );
         seed_startup_workspace_if_empty(&mut app);
+        // Browser access (spec v2): idle unless `vrspi device connect` turned it on
+        // for this session.
+        crate::remote::device_link::spawn_supervisor();
 
         // The server runs headless — disable local notification side effects.
         // Sound and terminal notifications are forwarded to connected clients
@@ -5251,6 +5254,8 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             ));
         }
         wait_for_old_public_sockets_to_close(Duration::from_secs(5))?;
+        // The new server takes browser access over from the one it replaces.
+        crate::remote::device_link::spawn_supervisor();
 
         let api_server = api::start_server_with_stop_control(
             api_tx.clone(),
