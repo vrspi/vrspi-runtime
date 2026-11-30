@@ -137,6 +137,19 @@ MAX_TUNNELS = int(os.environ.get("VRSPI_RELAY_MAX_TUNNELS", "256"))
 # Failed tunnel logins: 10 a minute from one address, then 5 minutes of 429.
 FAILURE_WINDOW, FAILURE_LIMIT, FAILURE_BLOCK, FAILURE_TABLE = 60.0, 10, 300.0, 4096
 
+# -- metering (Pro contract P3, .local/prd/vrspi-pro.md) ------------------------
+# Per owner and UTC month: counts only, never terminal content ([R7]).
+# Empty means "next to the registry", resolved when used.
+USAGE_DIR = os.environ.get("VRSPI_RELAY_USAGE_DIR", "")
+USAGE_FLUSH_SECONDS = 60.0
+USAGE_KEEP_MONTHS = 13
+# The console reads usage on a second listener that nginx and oauth2-proxy
+# never route to. Unset port: no admin listener at all.
+ADMIN_HOST = os.environ.get("VRSPI_RELAY_ADMIN_HOST", "") or LISTEN_HOST
+ADMIN_PORT = int(os.environ.get("VRSPI_RELAY_ADMIN_PORT", "0") or "0")
+ADMIN_TOKEN = os.environ.get("VRSPI_RELAY_ADMIN_TOKEN", "")
+ADMIN_TOKEN_MIN = 32
+
 DEVICE_ID = re.compile(r"^[0-9a-f]{32}$")
 INSTALL_ID = re.compile(r"^[0-9a-f]{32}$")
 DEVICE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -313,6 +326,7 @@ def register_device(owner: str, request: object) -> dict:
         # The live tunnel logged in with the token just retired.
         close_tunnel(device_id, WS_REVOKED, "token rotated")
         end_browser_sessions(device_id, "device token rotated")
+    METER.devices_changed(owner)
     log(f"registered {device_id} for {owner}" + (" (token rotated)" if rotated else ""))
     return {"device_id": device_id, "device_token": token, "tunnel_url": TUNNEL_URL}
 
@@ -378,6 +392,221 @@ def device_socket(user: str, device_id: str) -> Path | None:
         return None
     tunnel = live_tunnel(device_id)
     return tunnel.socket_path if tunnel is not None else None
+
+
+# -- metering (P3) ----------------------------------------------------------------
+
+MONTH = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
+USAGE_FILE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])\.json$")
+USAGE_COUNTERS = ("session_seconds", "active_seconds", "sessions", "bytes_in", "bytes_out")
+
+
+def usage_dir() -> Path:
+    return Path(USAGE_DIR) if USAGE_DIR else REGISTRY_PATH.parent / "usage"
+
+
+def utc_month(at: float | None = None) -> str:
+    return time.strftime("%Y-%m", time.gmtime(time.time() if at is None else at))
+
+
+def month_index(month: str) -> int:
+    year, number = month.split("-")
+    return int(year) * 12 + int(number) - 1
+
+
+def owned_device_count(owner: str) -> int:
+    try:
+        return sum(1 for entry in load_registry().values() if entry["owner"] == owner)
+    except RelayError:
+        return 0
+
+
+class MeteredSession:
+    """One open /attach. The browser thread counts bytes in, the PTY thread
+    bytes out, and the flusher drains both: hence the lock. Only lengths are
+    seen here, never the bytes themselves."""
+
+    def __init__(self, owner: str, opened: float) -> None:
+        self.owner = owner
+        self.opened = opened  # time.monotonic()
+        self.lock = threading.Lock()
+        self.credited_seconds = 0
+        self.credited_active = 0
+        self.bytes_in = 0
+        self.bytes_out = 0
+        # Wall-clock minutes in which any byte moved, and the last minute
+        # already credited, so a minute is never counted twice.
+        self.minutes: set[int] = set()
+        self.last_minute = -1
+
+    def moved(self, direction: str, count: int) -> None:
+        if count <= 0:
+            return
+        with self.lock:
+            setattr(self, direction, getattr(self, direction) + count)
+            self.minutes.add(int(time.time() // 60))
+
+    def drain(self, now: float) -> dict[str, int]:
+        """What happened since the last drain. Seconds are whole and exact:
+        the total so far minus what was already credited. Active seconds are
+        whole minutes with traffic, and never more than the session's own
+        seconds."""
+        with self.lock:
+            total = max(0, int(now - self.opened))
+            seconds = total - self.credited_seconds
+            self.credited_seconds = total
+            fresh = [minute for minute in self.minutes if minute > self.last_minute]
+            if fresh:
+                self.last_minute = max(fresh)
+            self.minutes.clear()
+            active = min(60 * len(fresh), total - self.credited_active)
+            self.credited_active += active
+            delta = {
+                "session_seconds": seconds,
+                "active_seconds": active,
+                "bytes_in": self.bytes_in,
+                "bytes_out": self.bytes_out,
+            }
+            self.bytes_in = self.bytes_out = 0
+        return delta
+
+
+class Meter:
+    """Usage per owner and UTC month, in usage/YYYY-MM.json.
+
+    Deltas collect in memory and are merged into the month's file at least
+    every USAGE_FLUSH_SECONDS, so a crash loses at most that much. Each flush
+    credits to the month it happens in, so a session across midnight on the
+    1st is split between the two months. Files older than USAGE_KEEP_MONTHS
+    are deleted.
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.open: set[MeteredSession] = set()
+        self.pending: dict[tuple[str, str], dict[str, int]] = {}
+
+    def _add(self, month: str, owner: str, delta: dict[str, int]) -> None:
+        row = self.pending.setdefault((month, owner), {})
+        for name, value in delta.items():
+            if name == "max_devices":
+                row[name] = max(row.get(name, 0), value)
+            elif value:
+                row[name] = row.get(name, 0) + value
+        row["last_seen"] = int(time.time())
+
+    def start(self, owner: str) -> MeteredSession:
+        session = MeteredSession(owner, time.monotonic())
+        devices = owned_device_count(owner)
+        with self.lock:
+            self.open.add(session)
+            self._add(utc_month(), owner, {"sessions": 1, "max_devices": devices})
+        return session
+
+    def end(self, session: MeteredSession) -> None:
+        with self.lock:
+            self.open.discard(session)
+            self._add(utc_month(), session.owner, session.drain(time.monotonic()))
+        self.flush()
+
+    def devices_changed(self, owner: str) -> None:
+        devices = owned_device_count(owner)
+        with self.lock:
+            self._add(utc_month(), owner, {"max_devices": devices})
+
+    def tick(self) -> None:
+        """Credit every open session up to now, then write."""
+        now = time.monotonic()
+        month = utc_month()
+        with self.lock:
+            for session in list(self.open):
+                self._add(month, session.owner, session.drain(now))
+        self.flush()
+
+    def flush(self) -> None:
+        with self.lock:
+            pending, self.pending = self.pending, {}
+        if not pending:
+            return
+        by_month: dict[str, dict[str, dict[str, int]]] = {}
+        for (month, owner), row in pending.items():
+            by_month.setdefault(month, {})[owner] = row
+        failed: dict[tuple[str, str], dict[str, int]] = {}
+        for month, rows in by_month.items():
+            try:
+                self._merge(month, rows)
+            except OSError as error:
+                log(f"usage {month}: cannot write, will retry: {error}")
+                failed.update({(month, owner): row for owner, row in rows.items()})
+        if failed:
+            # Back into pending, on top of anything counted meanwhile.
+            with self.lock:
+                for (month, owner), row in failed.items():
+                    row.pop("last_seen", None)
+                    self._add(month, owner, row)
+        self.prune()
+
+    def _merge(self, month: str, rows: dict[str, dict[str, int]]) -> None:
+        directory = usage_dir()
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = directory / f"{month}.json"
+        descriptor = os.open(directory / ".lock", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(descriptor, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = read_usage_file(path, quarantine=True)
+            for owner, row in rows.items():
+                current = data.setdefault(owner, {})
+                for name in USAGE_COUNTERS:
+                    current[name] = int(current.get(name, 0)) + row.get(name, 0)
+                current["max_devices"] = max(
+                    int(current.get("max_devices", 0)), row.get("max_devices", 0)
+                )
+                current["last_seen"] = max(int(current.get("last_seen", 0)), row["last_seen"])
+            body = json.dumps(data, indent=1, sort_keys=True).encode() + b"\n"
+            atomic_write(path, body, 0o600)
+
+    def prune(self, now: float | None = None) -> None:
+        oldest = month_index(utc_month(now)) - (USAGE_KEEP_MONTHS - 1)
+        try:
+            names = os.listdir(usage_dir())
+        except OSError:
+            return
+        for name in names:
+            match = USAGE_FILE.match(name)
+            if match and month_index(f"{match.group(1)}-{match.group(2)}") < oldest:
+                try:
+                    (usage_dir() / name).unlink()
+                    log(f"usage {name}: older than {USAGE_KEEP_MONTHS} months, deleted")
+                except OSError:
+                    pass
+
+    def run(self, stop: threading.Event) -> None:
+        while not stop.wait(USAGE_FLUSH_SECONDS):
+            try:
+                self.tick()
+            except Exception as error:  # the flusher must outlive any one bad write
+                log(f"usage flush failed: {error}")
+
+
+def read_usage_file(path: Path, quarantine: bool = False) -> dict[str, dict]:
+    """A month's usage. A corrupt file is moved aside, not overwritten, so
+    whatever it held can still be recovered by hand."""
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        data = None
+    if isinstance(data, dict) and all(isinstance(row, dict) for row in data.values()):
+        return data
+    if quarantine:
+        aside = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
+        os.replace(path, aside)
+        log(f"usage {path.name}: corrupt, moved to {aside.name}")
+    return {}
+
+
+METER = Meter()
 
 
 # -- tunnel login rate limit --------------------------------------------------
@@ -1180,6 +1409,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/devices/tunnel":
             self.tunnel()
             return
+        # The admin API lives only on the admin listener. Not even a 401
+        # here, so this port does not hint that it exists.
+        if path == "/internal" or path.startswith("/internal/"):
+            self.send_error(404, "not found")
+            return
         user = self.user()
         if user is None:
             # No identity means the proxy did not authenticate this request.
@@ -1350,6 +1584,8 @@ class Handler(BaseHTTPRequestHandler):
         cols = clamp("cols", 100, MAX_COLS)
         rows = clamp("rows", 30, MAX_ROWS)
         bridge = Bridge(target, cols, rows)
+        # P3: from the open handshake to close. Lengths only, never content.
+        metered = METER.start(user)
         conn = self.connection
         # A browser terminal may sit idle for hours; the handshake timeout no
         # longer applies once it is open.
@@ -1394,6 +1630,7 @@ class Handler(BaseHTTPRequestHandler):
                     send(ws_frame(chunk))
                 except OSError:
                     break
+                metered.moved("bytes_out", len(chunk))
             stop.set()
 
         reader = threading.Thread(target=pump_pty, daemon=True)
@@ -1430,6 +1667,7 @@ class Handler(BaseHTTPRequestHandler):
                         pass
                     continue
                 os.write(bridge.fd, payload)
+                metered.moved("bytes_in", len(payload))
         except OSError:
             pass
         finally:
@@ -1441,7 +1679,78 @@ class Handler(BaseHTTPRequestHandler):
                     if not sessions:
                         del BROWSER_SESSIONS[device_id]
             bridge.close()
+            METER.end(metered)
             self.close_connection = True
+
+
+# -- admin listener (P3) -----------------------------------------------------------
+
+ADMIN_FAILURES = FailureLimiter()
+
+
+class AdminHandler(BaseHTTPRequestHandler):
+    """The console's read access to usage, on its own port.
+
+    Nginx and oauth2-proxy never route here: the port sits on a docker network
+    shared only with the console, and the public listener answers 404 for
+    /internal/*. A bearer token only the console holds is still required.
+    """
+
+    protocol_version = "HTTP/1.1"
+    server_version = "vrspi-relay-admin"
+    timeout = HANDSHAKE_TIMEOUT
+
+    def log_message(self, fmt: str, *args) -> None:
+        sys.stderr.write("relay-admin %s - %s\n" % (self.address_string(), fmt % args))
+
+    def send_json(self, status: int, payload: dict, extra: dict[str, str] | None = None) -> None:
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def authorized(self) -> bool:
+        scheme, _, value = self.headers.get("Authorization", "").partition(" ")
+        return (
+            len(ADMIN_TOKEN) >= ADMIN_TOKEN_MIN
+            and scheme.lower() == "bearer"
+            and hmac.compare_digest(value.strip().encode(), ADMIN_TOKEN.encode())
+        )
+
+    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        from urllib.parse import parse_qs
+
+        address = self.client_address[0]
+        if ADMIN_FAILURES.blocked(address):
+            self.close_connection = True
+            self.send_json(429, {"error": "Too many failed attempts."})
+            return
+        # Authentication before routing: without the token, every path looks
+        # the same.
+        if not self.authorized():
+            ADMIN_FAILURES.fail(address)
+            self.close_connection = True
+            self.send_json(401, {"error": "Admin token required."}, {"WWW-Authenticate": "Bearer"})
+            return
+        path, _, query = self.path.partition("?")
+        if path.rstrip("/") != "/internal/usage":
+            self.send_json(404, {"error": "Not found."})
+            return
+        current = utc_month()
+        month = parse_qs(query).get("month", [current])[0]
+        if not MONTH.match(month):
+            self.send_json(400, {"error": "month must be YYYY-MM."})
+            return
+        if month == current:
+            # Open sessions count up to this moment.
+            METER.tick()
+        owners = read_usage_file(usage_dir() / f"{month}.json")
+        self.send_json(200, {"month": month, "generated_at": int(time.time()), "owners": owners})
 
 
 def prepare_tunnel_dir() -> None:
@@ -1477,6 +1786,16 @@ def main() -> int:
     if not ALLOWED_ORIGINS:
         sys.stderr.write("refusing to start: VRSPI_RELAY_ORIGINS is empty, so no page could attach.\n")
         return 2
+    if ADMIN_PORT:
+        if len(ADMIN_TOKEN) < ADMIN_TOKEN_MIN:
+            sys.stderr.write(
+                f"refusing to start: VRSPI_RELAY_ADMIN_PORT is set, so VRSPI_RELAY_ADMIN_TOKEN\n"
+                f"must be at least {ADMIN_TOKEN_MIN} characters.\n"
+            )
+            return 2
+        if ADMIN_PORT == LISTEN_PORT:
+            sys.stderr.write("refusing to start: the admin port must differ from VRSPI_RELAY_PORT.\n")
+            return 2
     try:
         load_registry()
         prepare_tunnel_dir()
@@ -1485,11 +1804,27 @@ def main() -> int:
         return 2
     server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
     server.daemon_threads = True
-    log(f"listening on {LISTEN_HOST}:{LISTEN_PORT}, tunnels in {TUNNEL_DIR}")
+    if ADMIN_PORT:
+        admin = ThreadingHTTPServer((ADMIN_HOST, ADMIN_PORT), AdminHandler)
+        admin.daemon_threads = True
+        threading.Thread(target=admin.serve_forever, name="admin", daemon=True).start()
+        log(f"admin listening on {ADMIN_HOST}:{ADMIN_PORT}")
+    stop_meter = threading.Event()
+    threading.Thread(target=METER.run, args=(stop_meter,), name="meter", daemon=True).start()
+
+    def terminate(signum, frame) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, terminate)
+    log(f"listening on {LISTEN_HOST}:{LISTEN_PORT}, tunnels in {TUNNEL_DIR}, usage in {usage_dir()}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        # docker stop sends SIGTERM: write what the last minute counted.
+        stop_meter.set()
+        METER.tick()
     return 0
 
 

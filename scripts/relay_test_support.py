@@ -77,6 +77,9 @@ class RelayCase(unittest.TestCase):
             "IDLE_TIMEOUT": 75.0,
             "TUNNEL_URL": "wss://app.vrspi.com/api/devices/tunnel",
             "LOGIN_FAILURES": relay.FailureLimiter(),
+            # Usage lands next to the registry, in this test's own directory.
+            "METER": relay.Meter(),
+            "USAGE_DIR": "",
             **self.patches,
         }
         for name, value in patches.items():
