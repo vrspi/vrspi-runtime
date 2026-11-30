@@ -18,7 +18,6 @@
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -75,6 +74,8 @@ impl std::fmt::Display for AccountError {
 /// Token endpoint responses this module needs.
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
+    #[serde(default)]
+    access_token: Option<String>,
     refresh_token: Option<String>,
     id_token: Option<String>,
 }
@@ -158,7 +159,8 @@ fn save(account: &StoredAccount) -> io::Result<()> {
 }
 
 /// The refresh token is a credential; on Unix only the owner may read it.
-/// Windows keeps the config directory under the user's own profile.
+/// Windows stages files in an owner-only directory so the file inherits its
+/// restricted DACL before any credential bytes are written.
 #[cfg(unix)]
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -173,7 +175,47 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
 
 #[cfg(not(unix))]
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
-    fs::write(path, bytes)
+    write_private_staged(path, bytes)
+}
+
+/// A fresh protected directory is essential: reusing a pre-existing directory
+/// would trust its ACL. Rename preserves the staged file's DACL on Windows and
+/// replaces an older default-ACL file without writing secrets into that file.
+#[cfg(any(not(unix), test))]
+fn write_private_staged(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "account path has no parent"))?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
+    for attempt in 0..16 {
+        let dir = parent.join(format!(
+            ".account-private-{}-{nonce}-{attempt}",
+            std::process::id()
+        ));
+        match crate::platform::create_remote_private_dir(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+        let staged = dir.join("account.tmp");
+        let result = (|| {
+            let mut file = crate::platform::create_remote_ssh_config_file(&staged)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&staged, path)
+        })();
+        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_dir(&dir);
+        return result;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a private account staging directory",
+    ))
 }
 
 fn forget() {
@@ -413,6 +455,94 @@ pub(crate) fn login() -> Result<StoredAccount, AccountError> {
     }
 }
 
+/// A short-lived access token for calling vrspi.com services as the signed-in
+/// user, such as registering this machine with the browser relay.
+///
+/// Signs in first when nobody is, and again when the server has ended the
+/// session, but only in a terminal: a supervisor running this unattended gets
+/// an error that says which command to run instead of a prompt nobody sees.
+pub(crate) fn access_token() -> Result<String, AccountError> {
+    for attempt in 0..2 {
+        let account = match load() {
+            Some(account) => account,
+            None if interactive() => login()?,
+            None => {
+                return Err(AccountError::Rejected(format!(
+                    "nobody is signed in on this machine; run `{} login` first",
+                    crate::EXECUTABLE_NAME
+                )))
+            }
+        };
+        let result = post_form(
+            &format!("{ISSUER}/protocol/openid-connect/token"),
+            &[
+                ("grant_type", "refresh_token"),
+                ("client_id", CLIENT_ID),
+                ("refresh_token", &account.refresh_token),
+            ],
+        );
+        match result {
+            Ok(body) => {
+                let tokens: TokenResponse = serde_json::from_value(body).map_err(|err| {
+                    AccountError::Other(format!("unexpected token response: {err}"))
+                })?;
+                let access = tokens.access_token.clone().ok_or_else(|| {
+                    AccountError::Other("the account server returned no access token".into())
+                })?;
+                // Refresh tokens rotate. Dropping the new one would sign the
+                // user out at the next launch check.
+                let mut updated = account;
+                if let Some(refresh) = tokens.refresh_token {
+                    updated.refresh_token = refresh;
+                }
+                updated.confirmed_at = now_unix();
+                if let Some(identity) = tokens.id_token.as_deref().and_then(identity_from_id_token)
+                {
+                    updated.subject = identity.subject;
+                    updated.email = identity.email;
+                    updated.name = identity.name;
+                }
+                persist_confirmation(&updated);
+                return Ok(access);
+            }
+            Err(AccountError::Rejected(_)) if attempt == 0 => {
+                forget();
+                if !interactive() {
+                    return Err(AccountError::Rejected(format!(
+                        "your session ended; run `{} login` again",
+                        crate::EXECUTABLE_NAME
+                    )));
+                }
+                eprintln!(
+                    "Your {} session ended. Please sign in again.",
+                    crate::brand::PRODUCT_NAME
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(AccountError::Other("sign-in did not complete".into()))
+}
+
+/// Sends a JSON request over verified TLS without a system HTTP program.
+/// Credentials remain in process memory and never appear in argv or logs.
+pub(crate) fn bearer_json(
+    method: &str,
+    url: &str,
+    access_token: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, AccountError> {
+    crate::net::http::request_json(method, url, Some(access_token), body).map_err(network_error)
+}
+
+fn network_error(error: crate::net::http::Error) -> AccountError {
+    match error {
+        crate::net::http::Error::Network(message) => AccountError::Network(message.into()),
+        crate::net::http::Error::Rejected(message) => AccountError::Rejected(message),
+        crate::net::http::Error::Other(message) => AccountError::Other(message),
+    }
+}
+
 /// `vrspi logout`: ends the session on the server too, then forgets it.
 pub(crate) fn logout() -> Option<StoredAccount> {
     let account = load()?;
@@ -515,86 +645,10 @@ fn identity_from_id_token(id_token: &str) -> Option<Identity> {
     })
 }
 
-fn form_encode(pairs: &[(&str, &str)]) -> String {
-    fn encode(value: &str) -> String {
-        let mut out = String::with_capacity(value.len());
-        for byte in value.bytes() {
-            match byte {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                    out.push(byte as char)
-                }
-                b' ' => out.push('+'),
-                _ => out.push_str(&format!("%{byte:02X}")),
-            }
-        }
-        out
-    }
-    pairs
-        .iter()
-        .map(|(key, value)| format!("{}={}", encode(key), encode(value)))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-/// POSTs a form and returns the JSON body. The body goes through stdin so
-/// tokens never appear in the process list.
+/// POSTs an OAuth form over verified TLS. Existing rejection categories are
+/// preserved so pending login, invalid grants and offline grace keep working.
 fn post_form(url: &str, pairs: &[(&str, &str)]) -> Result<serde_json::Value, AccountError> {
-    let mut child = crate::noninteractive_process::curl_command()
-        .args([
-            "-sS",
-            "--connect-timeout",
-            "8",
-            "--max-time",
-            "15",
-            "-H",
-            "Content-Type: application/x-www-form-urlencoded",
-            "-H",
-            "Accept: application/json",
-            "--data-binary",
-            "@-",
-            "-w",
-            "\n%{http_code}",
-            url,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| AccountError::Network(format!("curl could not start: {err}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(form_encode(pairs).as_bytes())
-            .map_err(|err| AccountError::Network(err.to_string()))?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|err| AccountError::Network(err.to_string()))?;
-    if !output.status.success() {
-        return Err(AccountError::Network(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let (body, status) = text.rsplit_once('\n').unwrap_or(("", text.as_ref()));
-    let status: u16 = status.trim().parse().unwrap_or(0);
-    let json: serde_json::Value = if body.trim().is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::from_str(body)
-            .map_err(|_| AccountError::Other(format!("unexpected response ({status})")))?
-    };
-    match status {
-        200..=299 => Ok(json),
-        400..=499 => Err(AccountError::Rejected(
-            json.get("error")
-                .and_then(|e| e.as_str())
-                .unwrap_or("rejected")
-                .to_string(),
-        )),
-        _ => Err(AccountError::Network(format!(
-            "account server answered {status}"
-        ))),
-    }
+    crate::net::http::post_form(url, pairs).map_err(network_error)
 }
 
 #[cfg(test)]
@@ -705,11 +759,21 @@ mod tests {
     }
 
     #[test]
-    fn form_encoding_escapes_reserved_characters() {
+    fn transport_errors_preserve_account_gate_categories() {
+        assert!(matches!(
+            network_error(crate::net::http::Error::Network("offline")),
+            AccountError::Network(_)
+        ));
         assert_eq!(
-            form_encode(&[("scope", "openid offline_access"), ("token", "a+b/c=&d")]),
-            "scope=openid+offline_access&token=a%2Bb%2Fc%3D%26d"
+            network_error(crate::net::http::Error::Rejected(
+                "authorization_pending".into()
+            )),
+            AccountError::Rejected("authorization_pending".into())
         );
+        assert!(matches!(
+            network_error(crate::net::http::Error::Other("bad response".into())),
+            AccountError::Other(_)
+        ));
     }
 
     #[test]
@@ -722,5 +786,45 @@ mod tests {
         assert_eq!(identity.email, "ada@example.com");
         assert_eq!(identity.name.as_deref(), Some("Ada Lovelace"));
         assert!(identity_from_id_token("not-a-token").is_none());
+    }
+
+    #[test]
+    fn private_staging_replaces_old_file_and_cleans_up() {
+        let root = std::env::temp_dir().join(format!(
+            "vrspi-account-private-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir(&root).expect("root");
+        let target = root.join("account.json.tmp");
+        fs::write(&target, b"old").expect("old account");
+        write_private_staged(&target, b"new credential").expect("private replacement");
+        assert_eq!(fs::read(&target).expect("read"), b"new credential");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&target)
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(fs::read_dir(&root).expect("entries").count(), 1);
+        fs::remove_file(&target).expect("remove target");
+        fs::create_dir(&target).expect("replacement must fail against directory");
+        assert!(write_private_staged(&target, b"uncommitted secret").is_err());
+        assert!(target.is_dir());
+        assert_eq!(
+            fs::read_dir(&root).expect("entries").count(),
+            1,
+            "failed write cleans up private staging files"
+        );
+        fs::remove_dir_all(&root).expect("cleanup");
     }
 }

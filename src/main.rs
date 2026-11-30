@@ -79,6 +79,7 @@ mod kitty_graphics;
 mod layout;
 mod logging;
 mod metadata_tokens;
+mod net;
 mod noninteractive_process;
 mod pane;
 mod pane_graphics_files;
