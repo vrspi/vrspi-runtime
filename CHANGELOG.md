@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## [0.9.9] - 2026-11-30
+
+### Added
+- `vrspi account` and `vrspi device status` show your plan, for example
+  `Plan: Free (beta: no limits yet)`. Nothing is limited during the beta. If
+  a plan limit ever stops `vrspi device connect`, it says why and links to
+  https://vrspi.com/pricing.
+- `vrspi room task list` shows whether each task can be claimed now
+  (`claimable`) and which dependencies it is still waiting on (`waiting_on`).
+  A task's `state` alone can read `ready` while it still waits on unverified
+  work.
+
+### Fixed
+- Room commands refuse an option they don't know, an option without its
+  value, and extra arguments, instead of silently ignoring them. Before,
+  `"--depends-on task_2"` passed as one quoted argument created a task with
+  no dependencies at all.
+- Claiming a task whose dependency exists but is not verified yet now says
+  `waiting on task_18 (submitted; claimable once it is verified)`, not that
+  the dependency does not exist.
+
 ## [0.9.8] - 2026-11-30
 
 ### Added
