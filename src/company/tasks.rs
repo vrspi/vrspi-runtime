@@ -725,9 +725,16 @@ pub(crate) enum TaskError {
     CrossRoomDependency {
         task_id: String,
     },
-    /// A dependency is missing, unfinished, or would form a cycle.
+    /// A dependency does not exist, or (with `state`) exists but is not
+    /// verified yet, so the task cannot be claimed.
+    ///
+    /// `state` is optional rather than a new variant because refusals are
+    /// journaled: an older build reads this entry and ignores the field,
+    /// whereas an unknown variant would stop its journal replay.
     DependencyMissing {
         task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<TaskState>,
     },
     DependencyCycle {
         task_id: String,
@@ -764,7 +771,8 @@ impl TaskError {
             Self::IdempotencyConflict { .. } => "task_idempotency_conflict",
             Self::RevisionRequired => "task_revision_required",
             Self::CrossRoomDependency { .. } => "task_cross_room_dependency",
-            Self::DependencyMissing { .. } => "task_dependency_missing",
+            Self::DependencyMissing { state: Some(_), .. } => "task_dependency_pending",
+            Self::DependencyMissing { state: None, .. } => "task_dependency_missing",
             Self::DependencyCycle { .. } => "task_dependency_cycle",
             Self::BlockerOpen { .. } => "task_blocker_open",
             Self::BlockerNotFound => "task_blocker_not_found",
@@ -813,7 +821,17 @@ impl TaskError {
             Self::CrossRoomDependency { task_id } => {
                 format!("{task_id} belongs to another room; declare a cross-room contract first")
             }
-            Self::DependencyMissing { task_id } => format!("dependency {task_id} does not exist"),
+            Self::DependencyMissing {
+                task_id,
+                state: None,
+            } => format!("dependency {task_id} does not exist"),
+            Self::DependencyMissing {
+                task_id,
+                state: Some(state),
+            } => format!(
+                "waiting on {task_id} ({}); claimable once it is verified",
+                format!("{state:?}").to_lowercase()
+            ),
             Self::DependencyCycle { task_id } => {
                 format!("dependency on {task_id} would form a cycle")
             }
@@ -1231,6 +1249,7 @@ impl TaskLedger {
             let Some(dependency_task) = self.task(dependency) else {
                 return Err(TaskError::DependencyMissing {
                     task_id: dependency.clone(),
+                    state: None,
                 });
             };
             // Work may only wait on work its own room can see. A cross-room
@@ -1340,12 +1359,26 @@ impl TaskLedger {
                     to: "claim".into(),
                 });
             }
-            return Err(TaskError::DependencyMissing {
-                task_id: task
-                    .depends_on
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| task_id.to_string()),
+            // Name the first dependency that holds the task back, and say
+            // whether it is unfinished or truly gone. With every dependency
+            // verified, it is the task's own state that refuses the claim.
+            let pending = task
+                .depends_on
+                .iter()
+                .find(|dependency| {
+                    self.task(dependency)
+                        .is_none_or(|dep| dep.state != TaskState::Verified)
+                })
+                .cloned();
+            return Err(match pending {
+                Some(dependency) => TaskError::DependencyMissing {
+                    state: self.task(&dependency).map(|dep| dep.state),
+                    task_id: dependency,
+                },
+                None => TaskError::InvalidTransition {
+                    from: task.state,
+                    to: "claim".into(),
+                },
             });
         }
         self.next_attempt_id = self.next_attempt_id.saturating_add(1);
@@ -1647,6 +1680,7 @@ impl TaskLedger {
             let Some(dependency) = self.task(dependency_id) else {
                 return Err(TaskError::DependencyMissing {
                     task_id: dependency_id.to_string(),
+                    state: None,
                 });
             };
             if dependency.room_id != task.room_id {
@@ -4396,6 +4430,97 @@ mod tests {
             .expect("task")
             .depends_on
             .contains(&first));
+    }
+
+    #[test]
+    fn claiming_behind_an_unverified_dependency_says_what_it_waits_for() {
+        // B2: an existing but unverified dependency is "pending", not "missing".
+        let (mut ledger, first) = ledger_with_task();
+        let second = ledger
+            .create(
+                ctx(host(), "k-dep-pending", None, 11),
+                "room_3".into(),
+                "evt_2b".into(),
+                "Scheduler".into(),
+                "seat_10".into(),
+                vec![first.clone()],
+                None,
+            )
+            .expect("create")
+            .task_id;
+        let refused = ledger
+            .claim(
+                ctx(member("seat_10"), "k-early", at(&ledger, &second), 12),
+                &second,
+                "agent_1".into(),
+                10,
+            )
+            .expect_err("the dependency is not verified");
+        assert_eq!(
+            refused,
+            TaskError::DependencyMissing {
+                task_id: first.clone(),
+                state: Some(TaskState::Ready),
+            }
+        );
+        assert_eq!(refused.code(), "task_dependency_pending");
+        assert!(
+            refused
+                .message()
+                .contains(&format!("waiting on {first} (ready)")),
+            "{}",
+            refused.message()
+        );
+    }
+
+    #[test]
+    fn a_dependency_that_does_not_exist_is_still_called_missing() {
+        let (mut ledger, _) = ledger_with_task();
+        let refused = ledger
+            .create(
+                ctx(host(), "k-dep-missing", None, 11),
+                "room_3".into(),
+                "evt_2b".into(),
+                "Scheduler".into(),
+                "seat_10".into(),
+                vec!["task_nope".into()],
+                None,
+            )
+            .expect_err("unknown dependency");
+        assert_eq!(refused.code(), "task_dependency_missing");
+        assert!(refused.message().contains("task_nope does not exist"));
+    }
+
+    #[test]
+    fn a_pending_dependency_refusal_stays_readable_by_older_builds() {
+        // Refusals are journaled. A build from before B2 knows this variant
+        // without `state`; it must still read the entry rather than stop its
+        // journal replay there.
+        #[derive(Debug, Deserialize, PartialEq)]
+        enum OlderTaskError {
+            DependencyMissing { task_id: String },
+        }
+        let written = serde_json::to_string(&TaskError::DependencyMissing {
+            task_id: "task_18".into(),
+            state: Some(TaskState::Submitted),
+        })
+        .expect("serialize");
+        let older: OlderTaskError = serde_json::from_str(&written).expect("older build reads it");
+        assert_eq!(
+            older,
+            OlderTaskError::DependencyMissing {
+                task_id: "task_18".into()
+            }
+        );
+        // And this build still reads what older builds wrote.
+        let old_entry = r#"{"DependencyMissing":{"task_id":"task_18"}}"#;
+        assert_eq!(
+            serde_json::from_str::<TaskError>(old_entry).expect("new build reads old entry"),
+            TaskError::DependencyMissing {
+                task_id: "task_18".into(),
+                state: None,
+            }
+        );
     }
 
     #[test]
