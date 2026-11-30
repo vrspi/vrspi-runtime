@@ -1,0 +1,19 @@
+{
+  "version": "0.9.9",
+  "protocol": 21,
+  "notes": "### Added\n- `vrspi account` and `vrspi device status` show your plan, for example\n  `Plan: Free (beta: no limits yet)`. Nothing is limited during the beta. If\n  a plan limit ever stops `vrspi device connect`, it says why and links to\n  https://vrspi.com/pricing.\n- `vrspi room task list` shows whether each task can be claimed now\n  (`claimable`) and which dependencies it is still waiting on (`waiting_on`).\n  A task's `state` alone can read `ready` while it still waits on unverified\n  work.\n\n### Fixed\n- Room commands refuse an option they don't know, an option without its\n  value, and extra arguments, instead of silently ignoring them. Before,\n  `\"--depends-on task_2\"` passed as one quoted argument created a task with\n  no dependencies at all.\n- Claiming a task whose dependency exists but is not verified yet now says\n  `waiting on task_18 (submitted; claimable once it is verified)`, not that\n  the dependency does not exist.\n",
+  "assets": {
+    "linux-x86_64": "https://vrspi.com/runtime/releases/v0.9.9/vrspi-linux-x86_64",
+    "linux-aarch64": "https://vrspi.com/runtime/releases/v0.9.9/vrspi-linux-aarch64",
+    "macos-x86_64": "https://vrspi.com/runtime/releases/v0.9.9/vrspi-macos-x86_64",
+    "macos-aarch64": "https://vrspi.com/runtime/releases/v0.9.9/vrspi-macos-aarch64",
+    "windows-x86_64": "https://vrspi.com/runtime/releases/v0.9.9/vrspi-windows-x86_64.zip"
+  },
+  "sha256": {
+    "linux-x86_64": "15bc4615de4de4df216eefd45bf473ccf815a8c55d15527f00e01ee55745182e",
+    "linux-aarch64": "99b5944ef54382f6a03049feb5f5910820cb8dadbb36bb0494c186c7554fdd92",
+    "macos-x86_64": "060bdc4bb34c56915a5acbe2404139230ddd2f0bad4fafae5351d20fcf559ec5",
+    "macos-aarch64": "da79d16d0a2c4577a43476477eecd2d0cd5200eba17d303286dfc9da42dd41b8",
+    "windows-x86_64": "a9b3dca65d5a3689bac10b9b2bf8fcee490b01b8ae673179fb0458b84c5ddfb2"
+  }
+}
