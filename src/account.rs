@@ -55,6 +55,8 @@ pub(crate) enum AccountError {
     Network(String),
     /// The account server refused the session: deleted, revoked, or expired.
     Rejected(String),
+    /// The account is signed in, but its plan does not include this (402).
+    PlanRequired(String),
     /// Anything else, such as an unreadable response or a local I/O failure.
     Other(String),
 }
@@ -66,7 +68,7 @@ impl std::fmt::Display for AccountError {
             Self::Rejected(message) => {
                 write!(f, "the account server refused the session: {message}")
             }
-            Self::Other(message) => f.write_str(message),
+            Self::PlanRequired(message) | Self::Other(message) => f.write_str(message),
         }
     }
 }
@@ -455,6 +457,60 @@ pub(crate) fn login() -> Result<StoredAccount, AccountError> {
     }
 }
 
+/// An access token for display purposes only, such as showing the plan.
+///
+/// Unlike [`access_token`], it never starts a sign-in and never forgets the
+/// stored session when the server refuses it: printing a status line must not
+/// change who is signed in. The launch check keeps that job.
+pub(crate) fn access_token_quiet() -> Result<String, AccountError> {
+    let (access, updated) = quiet_refresh(load(), |refresh_token| {
+        post_form(
+            &format!("{ISSUER}/protocol/openid-connect/token"),
+            &[
+                ("grant_type", "refresh_token"),
+                ("client_id", CLIENT_ID),
+                ("refresh_token", refresh_token),
+            ],
+        )
+    })?;
+    persist_confirmation(&updated);
+    Ok(access)
+}
+
+/// The decisions of [`access_token_quiet`], with the network passed in so
+/// they can be tested offline. Returns the token and the account to save.
+fn quiet_refresh(
+    account: Option<StoredAccount>,
+    post: impl FnOnce(&str) -> Result<serde_json::Value, AccountError>,
+) -> Result<(String, StoredAccount), AccountError> {
+    let Some(account) = account else {
+        return Err(AccountError::Rejected(format!(
+            "nobody is signed in; run `{} login`",
+            crate::EXECUTABLE_NAME
+        )));
+    };
+    let body = post(&account.refresh_token).map_err(|err| match err {
+        AccountError::Rejected(_) => AccountError::Rejected(format!(
+            "session ended; run `{} login`",
+            crate::EXECUTABLE_NAME
+        )),
+        other => other,
+    })?;
+    let tokens: TokenResponse = serde_json::from_value(body)
+        .map_err(|err| AccountError::Other(format!("unexpected token response: {err}")))?;
+    let access = tokens
+        .access_token
+        .clone()
+        .ok_or_else(|| AccountError::Other("the account server returned no access token".into()))?;
+    // Refresh tokens rotate; keep the new one, as `access_token` does.
+    let mut updated = account;
+    if let Some(refresh) = tokens.refresh_token {
+        updated.refresh_token = refresh;
+    }
+    updated.confirmed_at = now_unix();
+    Ok((access, updated))
+}
+
 /// A short-lived access token for calling vrspi.com services as the signed-in
 /// user, such as registering this machine with the browser relay.
 ///
@@ -539,6 +595,7 @@ fn network_error(error: crate::net::http::Error) -> AccountError {
     match error {
         crate::net::http::Error::Network(message) => AccountError::Network(message.into()),
         crate::net::http::Error::Rejected(message) => AccountError::Rejected(message),
+        crate::net::http::Error::PlanRequired(message) => AccountError::PlanRequired(message),
         crate::net::http::Error::Other(message) => AccountError::Other(message),
     }
 }
@@ -600,6 +657,9 @@ pub(crate) fn run_command(args: &[String]) -> Option<i32> {
                     let name = account.name.as_deref().map(|n| format!("{n} ")).unwrap_or_default();
                     println!("Signed in as {name}<{}>", account.email);
                     println!("Last confirmed {}", describe_age(now_unix().saturating_sub(account.confirmed_at)));
+                    if let Some(plan) = crate::plan::current_line() {
+                        println!("{plan}");
+                    }
                     println!("Manage your account at https://vrspi.com/account");
                 }
                 None => println!(
@@ -681,6 +741,37 @@ mod tests {
     }
 
     const NOW: u64 = 2_000_000_000;
+
+    fn stored() -> StoredAccount {
+        StoredAccount {
+            subject: "s".into(),
+            email: "a@b.c".into(),
+            name: None,
+            refresh_token: "old-refresh".into(),
+            confirmed_at: 1,
+        }
+    }
+
+    #[test]
+    fn showing_the_plan_never_signs_anyone_in_or_out() {
+        // Fable's review of P5: a refused refresh must not start a sign-in or
+        // forget the account; it just reports that the session ended.
+        let refused = quiet_refresh(Some(stored()), |_| {
+            Err(AccountError::Rejected("invalid_grant".into()))
+        })
+        .expect_err("session ended");
+        assert!(matches!(&refused, AccountError::Rejected(text) if text.contains("session ended")));
+        let nobody = quiet_refresh(None, |_| panic!("no request without an account"))
+            .expect_err("nobody signed in");
+        assert!(matches!(nobody, AccountError::Rejected(_)));
+        let (access, updated) = quiet_refresh(Some(stored()), |token| {
+            assert_eq!(token, "old-refresh");
+            Ok(serde_json::json!({"access_token": "a.b.c", "refresh_token": "new-refresh"}))
+        })
+        .expect("refreshed");
+        assert_eq!(access, "a.b.c");
+        assert_eq!(updated.refresh_token, "new-refresh", "rotation is kept");
+    }
     const DAY: u64 = 24 * 60 * 60;
 
     fn account(confirmed_at: u64) -> StoredAccount {

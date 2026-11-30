@@ -17,6 +17,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) enum Error {
     Network(&'static str),
     Rejected(String),
+    /// 402: the account's plan does not include this. Kept apart from
+    /// `Rejected` so callers can point at pricing without guessing from text.
+    PlanRequired(String),
     Other(String),
 }
 
@@ -24,7 +27,9 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Network(message) => f.write_str(message),
-            Self::Rejected(message) | Self::Other(message) => f.write_str(message),
+            Self::Rejected(message) | Self::PlanRequired(message) | Self::Other(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -174,6 +179,13 @@ pub(super) fn parse_response(status: u16, bytes: &[u8]) -> Result<Value, Error> 
     match (status, json) {
         (200..=299, Some(json)) => Ok(json),
         (200..=299, None) => Err(Error::Other(format!("unexpected response ({status})"))),
+        (402, json) => Err(Error::PlanRequired(
+            json.as_ref()
+                .and_then(|json| json.get("error"))
+                .and_then(Value::as_str)
+                .map(|error| error.chars().take(512).collect())
+                .unwrap_or_else(|| "this needs a different Vrspi plan".into()),
+        )),
         (400..=499, json) => Err(Error::Rejected(
             json.as_ref()
                 .and_then(|json| json.get("error"))
@@ -224,5 +236,25 @@ mod config_tests {
         assert!(agent.config().proxy().is_none());
         assert!(agent.config().https_only());
         assert_eq!(agent.config().max_redirects(), 0);
+    }
+}
+
+#[cfg(test)]
+mod plan_required_tests {
+    use super::*;
+
+    #[test]
+    fn a_402_is_a_plan_refusal_with_the_relays_sentence() {
+        let body = br#"{"error":"Vrspi Free includes one machine.","upgrade_url":"https://vrspi.com/pricing"}"#;
+        match parse_response(402, body) {
+            Err(Error::PlanRequired(message)) => {
+                assert_eq!(message, "Vrspi Free includes one machine.")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            parse_response(403, br#"{"error":"no"}"#),
+            Err(Error::Rejected(_))
+        ));
     }
 }

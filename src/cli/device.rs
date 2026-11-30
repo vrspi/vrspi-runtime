@@ -92,6 +92,11 @@ fn connect(args: &[String]) -> io::Result<i32> {
             eprintln!("error: {message}");
             return Ok(1);
         }
+        Err(RegisterError::PlanRequired(message)) => {
+            eprintln!("{message}");
+            eprintln!("See plans: {}", crate::plan::PRICING_URL);
+            return Ok(1);
+        }
     };
     settings.browser_access = true;
     settings.session = crate::session::active_name();
@@ -167,6 +172,9 @@ fn status() -> io::Result<i32> {
     println!("This machine: {}", settings.name);
     if let Some(relay) = &settings.relay_url {
         println!("Relay: {relay}");
+    }
+    if let Some(plan) = crate::plan::current_line() {
+        println!("{plan}");
     }
     if settings.session != crate::session::active_name() {
         println!(

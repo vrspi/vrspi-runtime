@@ -330,12 +330,16 @@ pub(crate) enum RegisterError {
     Unreachable(String),
     /// Refused, or the answer could not be used. Retrying will not help.
     Refused(String),
+    /// The account's plan does not allow this (HTTP 402 from the relay).
+    PlanRequired(String),
 }
 
 impl std::fmt::Display for RegisterError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unreachable(message) | Self::Refused(message) => f.write_str(message),
+            Self::Unreachable(message) | Self::Refused(message) | Self::PlanRequired(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -343,6 +347,7 @@ impl std::fmt::Display for RegisterError {
 fn account_error(err: crate::account::AccountError) -> RegisterError {
     match err {
         crate::account::AccountError::Network(message) => RegisterError::Unreachable(message),
+        crate::account::AccountError::PlanRequired(message) => RegisterError::PlanRequired(message),
         crate::account::AccountError::Rejected(message)
         | crate::account::AccountError::Other(message) => RegisterError::Refused(message),
     }
