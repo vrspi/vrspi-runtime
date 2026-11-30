@@ -1,0 +1,60 @@
+---
+title: Continue in your browser
+description: Connect a Vrspi machine once, then continue its terminal session from a browser.
+---
+
+:::note[Unreleased]
+This guide describes the upcoming native browser-access feature. Vrspi 0.9.6 and 0.9.7 do not include this workflow. Clean-install validation on macOS, Windows and Linux is required before release.
+:::
+
+Use your existing Vrspi account to reach your machine from another computer or a phone. The machine needs only Vrspi: no SSH client, tunnel app, extra account or inbound port configuration.
+
+## Connect your machine
+
+Start Vrspi on the machine you want to reach. Keep its server running, then enable browser access once:
+
+```bash
+vrspi device connect
+```
+
+Sign in if prompted. You do not need `--relay`, `--owner`, SSH keys or a manually edited server configuration.
+
+Open [app.vrspi.com](https://app.vrspi.com), sign in with the same account, and select your machine. The browser attaches to the running session: it does not start a separate cloud machine or copy the workspace elsewhere.
+
+## Check availability
+
+```bash
+vrspi device status
+```
+
+An online machine is ready to open. If it is offline or reconnecting, check that the machine is awake, connected to the internet and still running the Vrspi server. Closing the browser leaves the server and its agents running.
+
+The connection is outbound over HTTPS/WSS on port 443. Opening a port on your router is unnecessary. HTTP and corporate proxy configurations are not supported in this first version.
+
+## Turn access off or remove a device
+
+On the machine, run:
+
+```bash
+vrspi device disconnect
+```
+
+This stops local browser access and attempts to remove the device from the relay. If the machine cannot reach the relay, remove the entry from app.vrspi.com once you can sign in there.
+
+To revoke access from another computer, remove the machine from the device list at app.vrspi.com. Revocation closes its active browser connections. Removing a device does not delete its local workspace. Run `vrspi device connect` again on the machine to enable access again.
+
+If another connection replaces this machine's tunnel unexpectedly, reconnect from the trusted machine to rotate its device token, or revoke it from the device list.
+
+## What the relay can see
+
+**The relay is trusted with terminal access.** TLS protects the connections to app.vrspi.com, but encryption ends at the relay. It can read the terminal input and output of a browser session and can control that session. Browser-to-device end-to-end encryption is not part of this version.
+
+Vrspi does not mirror your whole filesystem to the relay. However, terminal commands run with your local user's permissions and can read or change files. Treat access through the relay with the same care as access to your terminal.
+
+## Limits and older installations
+
+- The Vrspi server must remain running, awake and online. Browser access does not start the server automatically at computer login.
+- Use the same account on the machine and in the browser.
+- One device supports up to eight simultaneous browser connections; an account can register up to ten devices.
+- Removing the device revokes its token. It must reconnect explicitly to become available again.
+- The old SSH-based `vrspi device enroll --relay --owner` workflow is replaced by `vrspi device connect`. Old enrollments do not migrate automatically when the relay switches to the native tunnel. Update Vrspi and connect again.
