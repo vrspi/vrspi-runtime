@@ -309,12 +309,22 @@ pub struct RoomTaskInfo {
     pub attempts: u32,
     /// Whether a verdict currently stands. Submitted is not verified.
     pub verified: bool,
+    /// Whether it can be claimed right now. `state` is the lifecycle, so a
+    /// `ready` task can still be waiting on dependencies; this says whether
+    /// it actually is up for grabs.
+    #[serde(default)]
+    pub claimable: bool,
+    /// Dependencies that must be verified before it can be claimed.
+    #[serde(default)]
+    pub waiting_on: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RoomTaskListParams {
     pub room_id: String,
-    /// Only tasks whose dependencies are met and whose lease has not lapsed.
+    /// Only tasks that can be claimed now: every dependency verified, no
+    /// open blocker, and no live lease. Failed tasks stay in, since they may
+    /// be retried. These are exactly the tasks with `claimable` set.
     #[serde(default)]
     pub ready_only: bool,
 }

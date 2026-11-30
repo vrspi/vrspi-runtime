@@ -487,14 +487,14 @@ impl crate::app::App {
                 .ready_tasks(now)
                 .into_iter()
                 .filter(|task| task.room_id == params.room_id)
-                .map(task_info)
+                .map(|task| task_info(task, ledger, now))
                 .collect()
         } else {
             ledger
                 .tasks()
                 .iter()
                 .filter(|task| task.room_id == params.room_id)
-                .map(task_info)
+                .map(|task| task_info(task, ledger, now))
                 .collect()
         };
         responses::encode_success(id, ResponseResult::RoomTaskList { tasks })
@@ -645,10 +645,12 @@ impl crate::app::App {
                 // rather than from what the caller asked for.
                 let task_id =
                     task_id.or_else(|| result.events.first().map(|event| event.task_id.clone()));
+                let ledger = self.state.company.tasks();
+                let now = current_unix_ms();
                 let task = task_id
                     .as_deref()
-                    .and_then(|task_id| self.state.company.tasks().task(task_id))
-                    .map(task_info);
+                    .and_then(|task_id| ledger.task(task_id))
+                    .map(|task| task_info(task, ledger, now));
                 match task {
                     Some(task) => responses::encode_success(id, ResponseResult::RoomTask { task }),
                     None => responses::encode_error(
@@ -724,7 +726,11 @@ fn evidence_from_api(
         .collect()
 }
 
-pub(crate) fn task_info(task: &crate::company::tasks::Task) -> crate::api::schema::RoomTaskInfo {
+pub(crate) fn task_info(
+    task: &crate::company::tasks::Task,
+    ledger: &crate::company::tasks::TaskLedger,
+    now_unix_ms: u64,
+) -> crate::api::schema::RoomTaskInfo {
     use crate::api::schema::{RoomTaskInfo, RoomTaskStateValue};
     use crate::company::tasks::TaskState;
     RoomTaskInfo {
@@ -756,6 +762,8 @@ pub(crate) fn task_info(task: &crate::company::tasks::Task) -> crate::api::schem
         epoch: task.lease.as_ref().map(|lease| lease.epoch),
         attempts: task.attempts,
         verified: task.verification.is_some(),
+        claimable: ledger.is_claimable(task, now_unix_ms),
+        waiting_on: ledger.waiting_on(task),
     }
 }
 

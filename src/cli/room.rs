@@ -494,6 +494,13 @@ fn print_room_help() {
     eprintln!("  A member may accept a peer's record, but never its own.");
     eprintln!("  Options are checked per command. Use --flag=VALUE for text starting");
     eprintln!("  with '-', or -- before positional text that starts with '-'.");
+    eprintln!();
+    eprintln!("  Tasks: a task can be claimed once every dependency is *verified*;");
+    eprintln!("  submitted is not enough. `claimable` and `waiting_on` in a listing show");
+    eprintln!("  this; `state` is only the lifecycle. Failed tasks stay claimable so the");
+    eprintln!("  work can be retried. Any member except the task's owner, or the host, may");
+    eprintln!("  verify it. --evidence needs all three parts, e.g. test:e2e-run:3f9c2a1d.");
+    eprintln!("  Only the task's owner or the host may fail it.");
 }
 
 #[cfg(test)]

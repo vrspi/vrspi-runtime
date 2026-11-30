@@ -1187,6 +1187,25 @@ impl TaskLedger {
             .collect()
     }
 
+    /// Whether a scheduler could hand `task` out at `now`: exactly the rule
+    /// behind [`Self::ready_tasks`], exposed so listings can show it.
+    pub(crate) fn is_claimable(&self, task: &Task, now_unix_ms: u64) -> bool {
+        self.is_ready(task, now_unix_ms)
+    }
+
+    /// Dependencies of `task` that are not verified yet, in declared order.
+    /// A dependency that does not exist counts too: it can never be met.
+    pub(crate) fn waiting_on(&self, task: &Task) -> Vec<String> {
+        task.depends_on
+            .iter()
+            .filter(|dependency| {
+                self.task(dependency)
+                    .is_none_or(|dep| dep.state != TaskState::Verified)
+            })
+            .cloned()
+            .collect()
+    }
+
     fn is_ready(&self, task: &Task, now_unix_ms: u64) -> bool {
         let claimable = match task.state {
             TaskState::Ready | TaskState::Failed => true,
@@ -4521,6 +4540,49 @@ mod tests {
                 state: None,
             }
         );
+    }
+
+    #[test]
+    fn a_listing_says_whether_a_task_can_be_claimed_and_what_it_waits_for() {
+        // B3: `state` is the lifecycle; `claimable` and `waiting_on` are the
+        // answer a person or an agent actually needs.
+        let (mut ledger, first) = ledger_with_task();
+        let second = ledger
+            .create(
+                ctx(host(), "k-dep-listing", None, 11),
+                "room_3".into(),
+                "evt_2b".into(),
+                "Scheduler".into(),
+                "seat_10".into(),
+                vec![first.clone()],
+                None,
+            )
+            .expect("create")
+            .task_id;
+        let task = |ledger: &TaskLedger, id: &str| ledger.task(id).expect("task").clone();
+
+        let waiting = task(&ledger, &second);
+        assert_eq!(
+            waiting.state,
+            TaskState::Ready,
+            "the lifecycle alone says ready"
+        );
+        assert!(!ledger.is_claimable(&waiting, 20));
+        assert_eq!(ledger.waiting_on(&waiting), vec![first.clone()]);
+        assert!(ledger.is_claimable(&task(&ledger, &first), 20));
+
+        let mut clock = 20;
+        drive_to_verified(&mut ledger, &first, "seat_11", "seat_12", 1, &mut clock);
+        let unblocked = task(&ledger, &second);
+        assert!(ledger.is_claimable(&unblocked, clock + 1));
+        assert!(ledger.waiting_on(&unblocked).is_empty());
+        // `--ready` lists exactly the claimable tasks.
+        let ready: Vec<String> = ledger
+            .ready_tasks(clock + 1)
+            .iter()
+            .map(|task| task.task_id.clone())
+            .collect();
+        assert_eq!(ready, vec![second]);
     }
 
     #[test]

@@ -4549,7 +4549,7 @@
           "properties": {
             "ready_only": {
               "default": false,
-              "description": "Only tasks whose dependencies are met and whose lease has not lapsed.",
+              "description": "Only tasks that can be claimed now: every dependency verified, no\nopen blocker, and no live lease. Failed tasks stay in, since they may\nbe retried. These are exactly the tasks with `claimable` set.",
               "type": "boolean"
             },
             "room_id": {
@@ -12193,6 +12193,11 @@
               },
               "type": "array"
             },
+            "claimable": {
+              "default": false,
+              "description": "Whether it can be claimed right now. `state` is the lifecycle, so a\n`ready` task can still be waiting on dependencies; this says whether\nit actually is up for grabs.",
+              "type": "boolean"
+            },
             "depends_on": {
               "default": [],
               "items": {
@@ -12253,6 +12258,14 @@
             "verified": {
               "description": "Whether a verdict currently stands. Submitted is not verified.",
               "type": "boolean"
+            },
+            "waiting_on": {
+              "default": [],
+              "description": "Dependencies that must be verified before it can be claimed.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             }
           },
           "required": [
